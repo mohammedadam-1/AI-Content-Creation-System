@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tavily-litellm-agent"
+version = "0.1.0"
+description = "Flexible topic-search AI agent using Tavily search, LiteLLM (defaulting to Groq Cloud), and Pydantic structured outputs."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "litellm>=1.60.0",
+    "pydantic>=2.7.0",
+    "python-dotenv>=1.0.0",
+    "tavily-python>=0.5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+search-agent = "search_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
