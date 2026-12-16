@@ -61,12 +61,14 @@ class TavilySearchTool:
         default_search_depth: Literal["basic", "advanced"] = "basic",
         default_topic: Literal["general", "news", "finance"] = "general",
         default_max_results: int = 5,
+        max_snippet_chars: int | None = 600,
     ) -> None:
         self._api_key = api_key
         self._client = client
         self.default_search_depth = default_search_depth
         self.default_topic = default_topic
         self.default_max_results = default_max_results
+        self.max_snippet_chars = max_snippet_chars
 
     @property
     def client(self) -> TavilySearchClientProtocol:
@@ -179,7 +181,7 @@ class TavilySearchTool:
             {
                 "title": item.get("title", ""),
                 "url": item.get("url", ""),
-                "snippet": item.get("content", ""),
+                "snippet": self._truncate_snippet(item.get("content", "")),
                 "published_date": item.get("published_date"),
                 "relevance_score": item.get("score"),
             }
@@ -191,3 +193,11 @@ class TavilySearchTool:
             "query": raw_response.get("query", args.query),
             "results": normalized_results,
         }
+
+    def _truncate_snippet(self, text: str) -> str:
+        """Bound individual Tavily result snippets to keep LLM input compact."""
+        if self.max_snippet_chars is None or len(text) <= self.max_snippet_chars:
+            return text
+        if self.max_snippet_chars <= 3:
+            return text[: self.max_snippet_chars]
+        return text[: self.max_snippet_chars - 3].rstrip() + "..."

@@ -48,6 +48,12 @@ def _make_llm_response(content: str = "", tool_calls: list[dict[str, Any]] | Non
     return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
 
 
+@pytest.fixture(autouse=True)
+def _isolate_from_local_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure unit tests do not read developer .env files."""
+    monkeypatch.setattr("search_agent.config.load_dotenv", lambda *args, **kwargs: False)
+
+
 def test_default_config_uses_groq_cloud_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LLM_MODEL", raising=False)
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
@@ -111,19 +117,12 @@ def test_agent_executes_tavily_tool_loop_and_returns_pydantic_report() -> None:
     valid_report_json = json.dumps(
         {
             "topic": "Quantum error correction",
-            "executive_summary": "Recent milestones improved logical qubit lifetimes.",
             "key_findings": [
                 {
                     "claim": "Surface codes reduced logical error rates below threshold.",
                     "supporting_evidence": "Experimental runs showed exponential error suppression.",
-                    "source_urls": ["https://example.com/overview"],
                 }
             ],
-            "perspectives_or_nuances": ["Hardware scaling remains an engineering challenge."],
-            "knowledge_gaps": [],
-            "search_queries_executed": [],
-            "sources": [],
-            "confidence": "high",
         }
     )
 
@@ -162,15 +161,23 @@ def test_agent_executes_tavily_tool_loop_and_returns_pydantic_report() -> None:
     assert trace.output.search_queries_executed == ["quantum error correction breakthroughs"]
     assert len(trace.output.sources) == 1
     assert trace.output.sources[0].url == "https://example.com/overview"
-    assert trace.output.confidence == "high"
+    assert trace.output.key_findings[0].claim.startswith("Surface codes")
 
     # First two calls had tools; final synthesis call used response_format without tools
     assert "tools" in llm_calls[0]
     assert "tools" not in llm_calls[-1]
     assert llm_calls[-1]["response_format"]["type"] == "json_schema"
+    schema = llm_calls[-1]["response_format"]["json_schema"]["schema"]
+    assert set(schema["properties"]) == {"topic", "key_findings"}
+    assert set(schema["$defs"]["KeyFinding"]["properties"]) == {"claim", "supporting_evidence"}
+    for obj in [schema, *schema["$defs"].values()]:
+        assert set(obj["required"]) == set(obj["properties"])
+        assert obj["additionalProperties"] is False
+        assert all("default" not in prop for prop in obj["properties"].values())
 
 
-def test_agent_supports_custom_pydantic_model_and_fallback_when_json_schema_unsupported() -> None:
+@pytest.mark.parametrize("reject_json_object", [False, True])
+def test_agent_supports_custom_pydantic_model_and_format_fallbacks(reject_json_object: bool) -> None:
     class QuickSummary(BaseModel):
         headline: str = Field(...)
         bullet_points: list[str]
@@ -204,6 +211,8 @@ def test_agent_supports_custom_pydantic_model_and_fallback_when_json_schema_unsu
         seen_response_formats.append(rf)
         if rf and rf.get("type") == "json_schema":
             raise RuntimeError("BadRequestError: response_format json_schema is unsupported for this model")
+        if reject_json_object and rf == {"type": "json_object"}:
+            raise RuntimeError("litellm.BadRequestError: GroqException - Failed to validate JSON.")
 
         return _make_llm_response(
             content='```json\n{"headline": "LiteLLM + Groq", "bullet_points": ["Fast inference"]}\n```'
@@ -221,6 +230,39 @@ def test_agent_supports_custom_pydantic_model_and_fallback_when_json_schema_unsu
     assert result.bullet_points == ["Fast inference"]
     assert seen_response_formats[0]["type"] == "json_schema"
     assert seen_response_formats[1] == {"type": "json_object"}
+    assert seen_response_formats[2:] == ([None] if reject_json_object else [])
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_gpt_oss_empty_synthesis(recover: bool) -> None:
+    calls = []
+
+    def completion(**kwargs: Any) -> Any:
+        if "tools" in kwargs:
+            return _make_llm_response(content="Done.")
+        calls.append(kwargs)
+        assert kwargs["reasoning_effort"] == "low"
+        if recover and len(calls) == 3:
+            return _make_llm_response(
+                content='{"topic":"Test","key_findings":[]}'
+            )
+        response = _make_llm_response(content="   ")
+        response.choices[0].finish_reason = "length"
+        return response
+
+    agent = TopicSearchAgent(
+        config=AgentConfig(model="groq/openai/gpt-oss-120b", max_validation_retries=1),
+        tavily_tool=TavilySearchTool(client=FakeTavilyClient()),
+        completion_fn=completion,
+    )
+    if recover:
+        assert agent.run("Test").topic == "Test"
+        assert calls[2]["response_format"] == {"type": "json_object"}
+    else:
+        with pytest.raises(ValueError, match="Empty response.*finish_reason=length"):
+            agent.run("Test")
+        assert len(calls) == 6
+    assert "Keep values brief" in calls[1]["messages"][-1]["content"]
 
 
 def test_agent_retries_on_pydantic_validation_error() -> None:
@@ -257,8 +299,7 @@ def test_agent_retries_on_pydantic_validation_error() -> None:
 def test_cli_json_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     sample_report = TopicSearchReport(
         topic="Python 3.14",
-        executive_summary="Python 3.14 introduces new performance improvements.",
-        confidence="high",
+        key_findings=[],
     )
 
     monkeypatch.setattr(TopicSearchAgent, "run", lambda self, topic, instructions=None: sample_report)
@@ -268,7 +309,7 @@ def test_cli_json_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capture
     captured = capsys.readouterr()
     parsed = json.loads(captured.out)
     assert parsed["topic"] == "Python 3.14"
-    assert parsed["confidence"] == "high"
+    assert set(parsed) == {"topic", "key_findings", "sources", "search_queries_executed"}
 
 
 def test_agent_rejects_empty_topic() -> None:
@@ -281,7 +322,8 @@ def test_agent_rejects_empty_topic() -> None:
         agent.run("   ")
 
 
-def test_agent_stops_at_max_iterations_and_synthesizes() -> None:
+@pytest.mark.parametrize("limit", [1, 2, 20])
+def test_agent_stops_at_max_iterations_and_synthesizes(limit: int) -> None:
     fake_client = FakeTavilyClient()
     tool = TavilySearchTool(client=fake_client)
 
@@ -303,21 +345,90 @@ def test_agent_stops_at_max_iterations_and_synthesizes() -> None:
             content=json.dumps(
                 {
                     "topic": "Loop test",
-                    "executive_summary": "Synthesized after hitting max iterations.",
-                    "confidence": "medium",
+                    "key_findings": [{"claim": "Synthesized after hitting max iterations.", "supporting_evidence": "Test evidence"}],
                 }
             )
         )
 
     agent = TopicSearchAgent(
-        config=AgentConfig(max_iterations=2),
+        config=AgentConfig(max_iterations=limit),
         tavily_tool=tool,
         completion_fn=fake_completion,
     )
     trace = agent.run_with_trace("Loop test")
-    assert trace.iterations == 2
-    assert len(fake_client.calls) == 2
-    assert trace.output.executive_summary == "Synthesized after hitting max iterations."
+    assert trace.iterations == limit
+    assert len(fake_client.calls) == limit
+    assert trace.output.key_findings[0].claim == "Synthesized after hitting max iterations."
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "exhausted", "unrelated"])
+def test_groq_missing_query_recovery(outcome: str) -> None:
+    client = FakeTavilyClient()
+    attempts = []
+    error = (
+        "litellm.BadRequestError: GroqException - Tool call validation failed: "
+        "tool call validation failed: parameters for tool tavily_search did not match schema: "
+        "errors: [missing properties: 'query']"
+    )
+
+    def completion(**kwargs: Any) -> Any:
+        if "tools" not in kwargs:
+            return _make_llm_response(content='{"topic":"Test","key_findings":[]}')
+        attempts.append(kwargs)
+        if outcome == "unrelated":
+            raise RuntimeError("Invalid API key")
+        if len(attempts) == 1 or outcome == "exhausted":
+            raise RuntimeError(error)
+        return _make_llm_response(tool_calls=[{
+            "id": "retry", "type": "function",
+            "function": {"name": "tavily_search", "arguments": '{"query":"test evidence"}'},
+        }])
+
+    agent = TopicSearchAgent(
+        config=AgentConfig(max_iterations=1, max_validation_retries=1),
+        completion_fn=completion,
+        tavily_tool=TavilySearchTool(client=client),
+    )
+    if outcome == "recovered":
+        trace = agent.run_with_trace("Test")
+        assert trace.iterations == 1
+        assert trace.queries_executed == ["test evidence"]
+        assert len(client.calls) == 1
+        params = attempts[1]["tools"][0]["function"]["parameters"]
+        assert list(params["properties"]) == params["required"] == ["query"]
+        assert "query" in attempts[1]["messages"][-1]["content"]
+    else:
+        expected = "Invalid API key" if outcome == "unrelated" else "missing properties"
+        with pytest.raises(RuntimeError, match=expected):
+            agent.run("Test")
+        assert not client.calls
+    assert len(attempts) == (1 if outcome == "unrelated" else 2)
+
+
+def test_graph_starts_with_fresh_state_on_reuse() -> None:
+    responses = iter([
+        _make_llm_response(tool_calls=[
+            {"id": query, "type": "function", "function": {
+                "name": "tavily_search", "arguments": json.dumps({"query": query})
+            }}
+            for query in ("first", "second")
+        ]),
+        _make_llm_response(content='{"topic":"One","key_findings":[]}'),
+        _make_llm_response(content="Done"),
+        _make_llm_response(content='{"topic":"Two","key_findings":[]}'),
+    ])
+    agent = TopicSearchAgent(
+        config=AgentConfig(max_iterations=1),
+        tavily_tool=TavilySearchTool(client=FakeTavilyClient()),
+        completion_fn=lambda **kwargs: next(responses),
+    )
+    first = agent.run_with_trace("One")
+    second = agent.run_with_trace("Two")
+    assert first.queries_executed == ["first", "second"]
+    assert first.sources
+    assert second.queries_executed == []
+    assert second.sources == []
+    assert second.iterations == 1
 
 
 def test_agent_handles_unknown_tool_gracefully() -> None:
@@ -349,8 +460,7 @@ def test_agent_handles_unknown_tool_gracefully() -> None:
             content=json.dumps(
                 {
                     "topic": "Recovery",
-                    "executive_summary": "Recovered from unknown tool.",
-                    "confidence": "low",
+                    "key_findings": [{"claim": "Recovered from unknown tool.", "supporting_evidence": "Test evidence"}],
                 }
             )
         )
@@ -361,7 +471,177 @@ def test_agent_handles_unknown_tool_gracefully() -> None:
         completion_fn=fake_completion,
     )
     report = agent.run("Recovery")
-    assert report.executive_summary == "Recovered from unknown tool."
+    assert report.key_findings[0].claim == "Recovered from unknown tool."
     assert len(seen_tool_messages) == 1
     assert "Unknown tool" in seen_tool_messages[0]
 
+
+def test_default_snippet_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MAX_SNIPPET_CHARS", raising=False)
+
+    config = AgentConfig.from_env()
+    assert config.max_snippet_chars == 600
+
+    monkeypatch.setenv("MAX_INPUT_TOKENS", "3000")
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "800")
+    monkeypatch.setenv("MAX_SNIPPET_CHARS", "400")
+    overridden = AgentConfig.from_env()
+    assert overridden.max_snippet_chars == 400
+
+
+def test_tavily_tool_truncates_long_snippets() -> None:
+    long_content = "A" * 1500
+    fake_client = FakeTavilyClient(
+        responses={
+            "long topic": {
+                "query": "long topic",
+                "results": [
+                    {
+                        "title": "Long Article",
+                        "url": "https://example.com/long",
+                        "content": long_content,
+                    }
+                ],
+            }
+        }
+    )
+    tool = TavilySearchTool(client=fake_client, max_snippet_chars=600)
+    result = tool.execute({"query": "long topic"})
+    snippet = result["results"][0]["snippet"]
+    assert len(snippet) == 600
+    assert snippet.endswith("...")
+
+
+def test_agent_preserves_full_history_without_token_caps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MAX_INPUT_TOKENS", "4500")
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "1000")
+    huge_results = [
+        {
+            "title": f"Result {idx}",
+            "url": f"https://example.com/{idx}",
+            "content": f"Detailed evidence item {idx} " + ("word " * 400),
+            "published_date": "2026-12-01",
+            "score": 0.9,
+        }
+        for idx in range(10)
+    ]
+    fake_client = FakeTavilyClient(
+        responses={
+            "query 1": {"query": "query 1", "results": huge_results},
+            "query 2": {"query": "query 2", "results": huge_results},
+            "query 3": {"query": "query 3", "results": huge_results},
+        }
+    )
+    tool = TavilySearchTool(client=fake_client, max_snippet_chars=2000)
+
+    recorded_calls: list[dict[str, Any]] = []
+    step = 0
+
+    def fake_completion(**kwargs: Any) -> Any:
+        nonlocal step
+        step += 1
+        recorded_calls.append(kwargs)
+        if step <= 3:
+            return _make_llm_response(
+                tool_calls=[
+                    {
+                        "id": f"call_{step}",
+                        "type": "function",
+                        "function": {
+                            "name": "tavily_search",
+                            "arguments": json.dumps({"query": f"query {step}"}),
+                        },
+                    }
+                ]
+            )
+        if step == 4:
+            return _make_llm_response(content="Research complete.")
+        return _make_llm_response(
+            content=json.dumps(
+                {
+                    "topic": "Token cap test",
+                    "key_findings": [{"claim": "All searches completed.", "supporting_evidence": "Test evidence"}],
+                }
+            )
+        )
+
+    config = AgentConfig.from_env(max_iterations=5)
+    agent = TopicSearchAgent(config=config, tavily_tool=tool, completion_fn=fake_completion)
+
+    trace = agent.run_with_trace("Token cap test")
+    assert trace.output.key_findings[0].claim == "All searches completed."
+    assert trace.queries_executed == ["query 1", "query 2", "query 3"]
+    assert len(trace.output.sources) == 10
+
+    for call in recorded_calls:
+        assert "max_tokens" not in call
+        assert "max_completion_tokens" not in call
+
+    for call in recorded_calls[-2:]:
+        results = [json.loads(m["content"]) for m in call["messages"] if m["role"] == "tool"]
+        assert [r["query"] for r in results] == trace.queries_executed
+        assert all(len(r["results"]) == 10 for r in results)
+        assert all(len(item["snippet"]) > 1900 for r in results for item in r["results"])
+
+    # Synthesis prompt under json_schema mode should not duplicate the schema text
+    synthesis_call = recorded_calls[-1]
+    assert synthesis_call["response_format"]["type"] == "json_schema"
+    assert "JSON Schema:" not in synthesis_call["messages"][-1]["content"]
+
+
+def test_agent_retries_on_groq_rate_limit_and_parses_wait_time() -> None:
+    class FakeRateLimitError(Exception):
+        pass
+
+    tool = TavilySearchTool(client=FakeTavilyClient())
+    sleep_durations: list[float] = []
+    attempts = 0
+
+    def fake_completion(**kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise FakeRateLimitError(
+                "Rate limit reached for model `openai/gpt-oss-120b` on tokens per minute (TPM): "
+                "Limit 8000, Used 5149, Requested 3435. Please try again in 4.38s."
+            )
+        if "tools" in kwargs:
+            return _make_llm_response(content="Done.")
+        return _make_llm_response(
+            content=json.dumps(
+                {
+                    "topic": "Rate limit test",
+                    "key_findings": [{"claim": "Succeeded after backoff.", "supporting_evidence": "Test evidence"}],
+                }
+            )
+        )
+
+    agent = TopicSearchAgent(
+        config=AgentConfig(max_rate_limit_retries=2),
+        tavily_tool=tool,
+        completion_fn=fake_completion,
+        sleep_fn=sleep_durations.append,
+    )
+    report = agent.run("Rate limit test")
+    assert report.key_findings[0].claim == "Succeeded after backoff."
+    assert sleep_durations == [pytest.approx(4.88)]
+
+
+def test_agent_raises_after_exhausting_rate_limit_retries() -> None:
+    class FakeRateLimitError(Exception):
+        pass
+
+    sleep_durations: list[float] = []
+
+    def always_limited(**kwargs: Any) -> Any:
+        raise FakeRateLimitError("Rate limit reached. Please try again in 2.0s.")
+
+    agent = TopicSearchAgent(
+        config=AgentConfig(max_rate_limit_retries=2),
+        tavily_tool=TavilySearchTool(client=FakeTavilyClient()),
+        completion_fn=always_limited,
+        sleep_fn=sleep_durations.append,
+    )
+    with pytest.raises(FakeRateLimitError):
+        agent.run("Always limited")
+    assert len(sleep_durations) == 2

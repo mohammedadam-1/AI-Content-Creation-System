@@ -1,6 +1,25 @@
-# Tavily + LiteLLM Topic Search Agent
+# LangGraph + Tavily + LiteLLM Topic Search Agent
 
 A flexible, production-ready AI research agent that searches any topic using **Tavily** as a web-search tool, routes LLM calls through **LiteLLM** (defaulting to **Groq Cloud** models), and returns validated **Pydantic** structured outputs.
+
+## Workflow
+
+LangGraph controls each research run. The compiled graph is reused, and each invocation starts with fresh in-memory state. No external state service is required.
+
+```mermaid
+flowchart LR
+    Start --> research
+    research -->|tool calls| search
+    research -->|no calls| synthesize
+    search -->|rounds remaining| research
+    search -->|limit reached| synthesize
+    synthesize --> End
+```
+
+Each research round counts one model decision. The search node executes all requested tools in order, including on the last round. Synthesis runs without tools and validates the report with Pydantic. Format fallbacks and rate-limit retries stay local to model calls so they do not repeat completed searches.
+
+
+The default model output contains only `topic` and `key_findings` (each with `claim` and `supporting_evidence`). Python adds `sources` and `search_queries_executed` from the search trace to the final report. Custom response models define their own fields.
 
 ## Features
 
@@ -8,6 +27,7 @@ A flexible, production-ready AI research agent that searches any topic using **T
 - **Provider-agnostic LLM routing via LiteLLM**: Defaults to `groq/llama-3.3-70b-versatile`, with one-line switching to other Groq models (`groq/openai/gpt-oss-120b`, `groq/llama-3.1-8b-instant`) or any LiteLLM provider (`openai/...`, `anthropic/...`, `gemini/...`, `ollama/...`).
 - **Pydantic v2 structured outputs**: Returns a validated [`TopicSearchReport`](src/search_agent/schemas.py) by default, or any custom `pydantic.BaseModel` subclass you pass.
 - **Resilient structured decoding**: Tries strict `json_schema` output first and automatically falls back to `json_object` / prompted JSON with schema-validation retries for providers or models that don't support strict schemas.
+- **Token limits**: The agent sends the full conversation without a token budget and leaves completion length to the provider. Model context windows, output limits and rate limits still apply. Tavily snippets default to 600 characters per result.
 
 ## Setup
 
@@ -39,7 +59,7 @@ from search_agent import TopicSearchAgent
 agent = TopicSearchAgent()  # defaults to groq/llama-3.3-70b-versatile
 report = agent.run("What are the latest breakthroughs in solid-state batteries?")
 
-print(report.executive_summary)
+print(report.topic)
 for finding in report.key_findings:
     print("-", finding.claim)
 ```

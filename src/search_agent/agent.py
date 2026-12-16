@@ -5,14 +5,16 @@ from __future__ import annotations
 import copy
 import json
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypedDict, TypeVar
 
+from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ValidationError
 
 from search_agent.config import AgentConfig
-from search_agent.schemas import SourceReference, TopicSearchReport
+from search_agent.schemas import ResearchSynthesis, SourceReference, TopicSearchReport
 from search_agent.tools import TavilySearchTool
 
 T = TypeVar("T", bound=BaseModel)
@@ -24,12 +26,14 @@ Your job is to research any topic accurately and thoroughly using live web searc
 
 Guidelines:
 - Always call `tavily_search` before answering so your claims are grounded in retrieved sources.
+- Every tavily_search call requires a non-empty "query" string. The optional "topic" selects a search category.
 - Break broad or multi-part topics into focused search queries; run follow-up searches if initial results are incomplete or conflicting.
 - For time-sensitive topics or recent events, prefer `topic="news"` or a `time_range` filter.
 - Never fabricate URLs, statistics, dates, or citations. Only cite facts and URLs observed in tool outputs.
 - Once you have sufficient evidence to answer the topic comprehensively, stop calling tools and summarize your findings."""
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_RETRY_AFTER_RE = re.compile(r"try again in\s+(\d+(?:\.\d+)?)\s*(ms|s)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -51,6 +55,11 @@ def _make_strict_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
         if isinstance(node, dict):
             if node.get("type") == "object" or "properties" in node:
                 node.setdefault("additionalProperties", False)
+                properties = node.get("properties", {})
+                node["required"] = list(properties)
+                for prop in properties.values():
+                    if isinstance(prop, dict):
+                        prop.pop("default", None)
             for value in node.values():
                 _visit(value)
         elif isinstance(node, list):
@@ -115,6 +124,27 @@ def _serialize_assistant_message(message: Any) -> dict[str, Any]:
     return payload
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Detect LiteLLM/provider rate-limit errors across providers."""
+    exc_name = type(exc).__name__.lower()
+    if "ratelimit" in exc_name:
+        return True
+    text = str(exc).lower()
+    return "rate limit" in text or "ratelimiterror" in text or "rate_limit_exceeded" in text
+
+
+def _compute_rate_limit_wait(exc: Exception, attempt: int, max_wait: float) -> float:
+    """Parse provider retry delay (e.g. Groq 'try again in 4.38s') or use backoff."""
+    match = _RETRY_AFTER_RE.search(str(exc))
+    if match:
+        amount = float(match.group(1))
+        unit = match.group(2).lower()
+        delay = (amount / 1000.0 + 0.25) if unit == "ms" else (amount + 0.5)
+    else:
+        delay = 2.0 * (2**attempt)
+    return min(max_wait, max(0.1, delay))
+
+
 def _is_response_format_unsupported(exc: Exception) -> bool:
     """Detect provider rejections specific to response_format / json_schema."""
     text = str(exc).lower()
@@ -129,6 +159,15 @@ def _is_response_format_unsupported(exc: Exception) -> bool:
     return any(keyword in text for keyword in keywords)
 
 
+class _ResearchState(TypedDict):
+    messages: list[dict[str, Any]]
+    queries: list[str]
+    sources: dict[str, SourceReference]
+    iterations: int
+    response_model: type[BaseModel]
+    output: BaseModel | None
+
+
 class TopicSearchAgent:
     """AI agent that searches any topic via Tavily, routes LLMs via LiteLLM, and returns Pydantic models."""
 
@@ -137,6 +176,7 @@ class TopicSearchAgent:
         config: AgentConfig | None = None,
         tavily_tool: TavilySearchTool | None = None,
         completion_fn: CompletionFn | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self.config = config or AgentConfig.from_env()
         self.tavily_tool = tavily_tool or TavilySearchTool(
@@ -144,8 +184,28 @@ class TopicSearchAgent:
             default_search_depth=self.config.search_depth,
             default_topic=self.config.search_topic,
             default_max_results=self.config.max_search_results,
+            max_snippet_chars=self.config.max_snippet_chars,
         )
         self._completion_fn: CompletionFn | None = completion_fn
+        self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
+
+        graph = StateGraph(_ResearchState)
+        graph.add_node("research", self._research)
+        graph.add_node("search", self._search)
+        graph.add_node("synthesize", self._synthesize)
+        graph.add_edge(START, "research")
+        graph.add_conditional_edges(
+            "research",
+            lambda state: bool(state["messages"][-1].get("tool_calls")),
+            {True: "search", False: "synthesize"},
+        )
+        graph.add_conditional_edges(
+            "search",
+            lambda state: state["iterations"] < self.config.max_iterations,
+            {True: "research", False: "synthesize"},
+        )
+        graph.add_edge("synthesize", END)
+        self._graph = graph.compile()
 
     def run(
         self,
@@ -175,54 +235,87 @@ class TopicSearchAgent:
             {"role": "user", "content": self._build_user_prompt(topic, instructions)},
         ]
 
-        queries_executed: list[str] = []
-        sources_by_url: dict[str, SourceReference] = {}
-        tools = [self.tavily_tool.to_litellm_tool_schema()]
-        iterations = 0
-
-        for step in range(1, self.config.max_iterations + 1):
-            iterations = step
-            response = self._call_llm(
-                messages=messages,
-                tools=tools,
-                tool_choice="auto",
-            )
-            assistant_msg = _serialize_assistant_message(response.choices[0].message)
-            messages.append(assistant_msg)
-
-            tool_calls = assistant_msg.get("tool_calls")
-            if not tool_calls:
-                break
-
-            for tool_call in tool_calls:
-                tool_output = self._execute_tool_call(
-                    tool_call=tool_call,
-                    queries_executed=queries_executed,
-                    sources_by_url=sources_by_url,
-                )
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call["id"],
-                        "name": tool_call["function"]["name"],
-                        "content": json.dumps(tool_output),
-                    }
-                )
-
-        structured_output = self._synthesize_structured_output(
-            messages=messages,
-            response_model=response_model,
-            queries_executed=queries_executed,
-            sources=list(sources_by_url.values()),
+        # Each research round can take two graph steps, followed by synthesis.
+        result = self._graph.invoke(
+            {
+                "messages": messages,
+                "queries": [],
+                "sources": {},
+                "iterations": 0,
+                "response_model": response_model,
+                "output": None,
+            },
+            config={"recursion_limit": 2 * self.config.max_iterations + 3},
         )
-
         return AgentRunResult(
-            output=structured_output,
+            output=result["output"],
             model=self.config.model,
-            queries_executed=queries_executed,
-            sources=list(sources_by_url.values()),
-            iterations=iterations,
+            queries_executed=result["queries"],
+            sources=list(result["sources"].values()),
+            iterations=result["iterations"],
         )
+
+    def _research(self, state: _ResearchState) -> dict[str, Any]:
+        tool = self.tavily_tool.to_litellm_tool_schema()
+        messages = state["messages"]
+        for attempt in range(self.config.max_validation_retries + 1):
+            try:
+                response = self._call_llm(messages=messages, tools=[tool], tool_choice="auto")
+                break
+            except Exception as exc:
+                # Groq can reject the request before the search node receives a call.
+                error = str(exc).lower()
+                if (
+                    attempt == self.config.max_validation_retries
+                    or "tool call validation failed" not in error
+                    or "tavily_search" not in error
+                    or not re.search(r"""missing properties:\s*['"]query['"]""", error)
+                ):
+                    raise
+                tool = copy.deepcopy(tool)
+                params = tool["function"]["parameters"]
+                params["properties"] = {"query": params["properties"]["query"]}
+                messages = [*state["messages"], {
+                    "role": "user",
+                    "content": (
+                        'The search call was rejected because "query" was missing. '
+                        'Retry tavily_search with only {"query": "<specific search terms>"}. '
+                        'Replace the placeholder with search terms for the requested research.'
+                    ),
+                }]
+        assistant = _serialize_assistant_message(response.choices[0].message)
+        return {
+            "messages": [*state["messages"], assistant],
+            "iterations": state["iterations"] + 1,
+        }
+
+    def _search(self, state: _ResearchState) -> dict[str, Any]:
+        messages = list(state["messages"])
+        queries = list(state["queries"])
+        sources = dict(state["sources"])
+        for call in state["messages"][-1]["tool_calls"]:
+            result = self._execute_tool_call(call, queries, sources)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "name": call["function"]["name"],
+                "content": json.dumps(result),
+            })
+        return {"messages": messages, "queries": queries, "sources": sources}
+
+    def _synthesize(self, state: _ResearchState) -> dict[str, Any]:
+        model = state["response_model"]
+        if model is TopicSearchReport:
+            synthesis = self._synthesize_structured_output(state["messages"], ResearchSynthesis)
+            output = TopicSearchReport(
+                topic=synthesis.topic,
+                key_findings=synthesis.key_findings,
+                search_queries_executed=state["queries"],
+                sources=list(state["sources"].values()),
+            )
+        else:
+            output = self._synthesize_structured_output(state["messages"], model)
+        return {"output": output}
 
     def _build_user_prompt(self, topic: str, instructions: str | None) -> str:
         prompt = f"Research the following topic thoroughly using web search:\n\n{topic.strip()}"
@@ -260,47 +353,75 @@ class TopicSearchAgent:
                     )
         return result
 
+    def _build_synthesis_prompt(
+        self,
+        response_model: type[BaseModel],
+        include_schema_in_prompt: bool,
+    ) -> str:
+        base_prompt = (
+            "Now synthesize everything you found into a single valid JSON object "
+            f"matching `{response_model.__name__}`. "
+            "Return JSON only—no markdown commentary outside the JSON."
+        )
+        if response_model is ResearchSynthesis:
+            base_prompt += (
+                " Return only topic and key_findings. Each finding must contain only "
+                "claim and supporting_evidence. Use concise evidence from the search results "
+                "and omit URLs."
+            )
+        if not include_schema_in_prompt:
+            return base_prompt
+        compact_schema = json.dumps(response_model.model_json_schema(), separators=(",", ":"))
+        return f"{base_prompt}\n\nJSON Schema:\n{compact_schema}"
+
     def _synthesize_structured_output(
         self,
         messages: list[dict[str, Any]],
         response_model: type[T],
-        queries_executed: list[str],
-        sources: list[SourceReference],
     ) -> T:
-        schema_json = json.dumps(response_model.model_json_schema(), indent=2)
-        synthesis_messages = list(messages) + [
-            {
-                "role": "user",
-                "content": (
-                    "Now synthesize everything you found into a single valid JSON object "
-                    f"matching the `{response_model.__name__}` schema below. "
-                    "Return JSON only—no markdown commentary outside the JSON.\n\n"
-                    f"JSON Schema:\n{schema_json}"
-                ),
-            }
-        ]
-
         strategies = self._build_response_format_strategies(response_model)
         last_error: Exception | None = None
+        options: dict[str, Any] = {}
+        if self.config.model in {"groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"}:
+            options["reasoning_effort"] = self.config.litellm_extra_kwargs.get("reasoning_effort", "low")
 
         for response_format in strategies:
-            attempt_messages = list(synthesis_messages)
+            include_schema = not (response_format and response_format.get("type") == "json_schema")
+            attempt_messages = list(messages) + [
+                {
+                    "role": "user",
+                    "content": self._build_synthesis_prompt(
+                        response_model=response_model,
+                        include_schema_in_prompt=include_schema,
+                    ),
+                }
+            ]
             try:
                 for _ in range(self.config.max_validation_retries + 1):
                     response = self._call_llm(
                         messages=attempt_messages,
                         response_format=response_format,
+                        **options,
                     )
-                    raw_content = response.choices[0].message.content or ""
+                    choice = response.choices[0]
+                    raw_content = choice.message.content or ""
+                    reason = getattr(choice, "finish_reason", None)
+                    if not raw_content.strip() or reason == "length":
+                        problem = "Empty response" if not raw_content.strip() else "Truncated response"
+                        last_error = ValueError(
+                            f"{problem} (finish_reason={reason}). Check the provider's completion limits."
+                        )
+                        attempt_messages = list(messages) + [{
+                            "role": "user",
+                            "content": self._build_synthesis_prompt(response_model, include_schema)
+                            + " Keep values brief. Use empty arrays for optional lists. "
+                            "Return the complete JSON object immediately.",
+                        }]
+                        continue
                     json_text = _extract_json_text(raw_content)
 
                     try:
-                        parsed = response_model.model_validate_json(json_text)
-                        return self._enrich_report_metadata(
-                            parsed=parsed,
-                            queries_executed=queries_executed,
-                            sources=sources,
-                        )
+                        return response_model.model_validate_json(json_text)
                     except (ValidationError, ValueError) as exc:
                         last_error = exc
                         attempt_messages.append({"role": "assistant", "content": raw_content})
@@ -314,9 +435,14 @@ class TopicSearchAgent:
                                 ),
                             }
                         )
-                break
+                if raw_content.strip() and reason != "length":
+                    break
             except Exception as exc:
-                if response_format is not None and _is_response_format_unsupported(exc):
+                # Groq can reject generated JSON before we receive content to validate.
+                if response_format is not None and (
+                    _is_response_format_unsupported(exc)
+                    or "failed to validate json" in str(exc).lower()
+                ):
                     last_error = exc
                     continue
                 raise
@@ -346,23 +472,6 @@ class TopicSearchAgent:
         strategies.append(None)
         return strategies
 
-    def _enrich_report_metadata(
-        self,
-        parsed: T,
-        queries_executed: list[str],
-        sources: list[SourceReference],
-    ) -> T:
-        """Backfill verified search trace metadata on TopicSearchReport if omitted."""
-        if isinstance(parsed, TopicSearchReport):
-            updates: dict[str, Any] = {}
-            if not parsed.search_queries_executed and queries_executed:
-                updates["search_queries_executed"] = queries_executed
-            if not parsed.sources and sources:
-                updates["sources"] = sources
-            if updates:
-                return parsed.model_copy(update=updates)  # type: ignore[return-value]
-        return parsed
-
     def _get_completion_fn(self) -> CompletionFn:
         if self._completion_fn is None:
             import litellm
@@ -381,4 +490,17 @@ class TopicSearchAgent:
             call_kwargs["api_base"] = self.config.api_base
         if self.config.api_key:
             call_kwargs["api_key"] = self.config.api_key
-        return self._get_completion_fn()(**call_kwargs)
+
+        completion_fn = self._get_completion_fn()
+        for attempt in range(self.config.max_rate_limit_retries + 1):
+            try:
+                return completion_fn(**call_kwargs)
+            except Exception as exc:
+                if not _is_rate_limit_error(exc) or attempt >= self.config.max_rate_limit_retries:
+                    raise
+                wait_seconds = _compute_rate_limit_wait(
+                    exc=exc,
+                    attempt=attempt,
+                    max_wait=self.config.rate_limit_max_wait_seconds,
+                )
+                self._sleep_fn(wait_seconds)

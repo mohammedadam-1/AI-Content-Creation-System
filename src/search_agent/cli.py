@@ -70,31 +70,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def format_report(report: TopicSearchReport) -> str:
     """Render a TopicSearchReport as clean readable text."""
-    lines = [
-        f"# {report.topic}",
-        f"Confidence: {report.confidence}",
-        "",
-        "## Executive Summary",
-        report.executive_summary,
-    ]
+    lines = [f"# {report.topic}"]
 
     if report.key_findings:
         lines.extend(["", "## Key Findings"])
         for idx, finding in enumerate(report.key_findings, start=1):
             lines.append(f"{idx}. **{finding.claim}**")
             lines.append(f"   {finding.supporting_evidence}")
-            if finding.source_urls:
-                lines.append(f"   Sources: {', '.join(finding.source_urls)}")
-
-    if report.perspectives_or_nuances:
-        lines.extend(["", "## Perspectives & Nuances"])
-        for item in report.perspectives_or_nuances:
-            lines.append(f"- {item}")
-
-    if report.knowledge_gaps:
-        lines.extend(["", "## Knowledge Gaps"])
-        for gap in report.knowledge_gaps:
-            lines.append(f"- {gap}")
 
     if report.sources:
         lines.extend(["", "## Sources"])

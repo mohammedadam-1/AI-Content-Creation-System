@@ -11,10 +11,9 @@ from pydantic import BaseModel, Field
 DEFAULT_GROQ_MODEL = "groq/llama-3.3-70b-versatile"
 
 RECOMMENDED_GROQ_MODELS: tuple[str, ...] = (
-    "groq/llama-3.3-70b-versatile",
     "groq/openai/gpt-oss-120b",
     "groq/openai/gpt-oss-20b",
-    "groq/llama-3.1-8b-instant",
+
 )
 
 
@@ -51,8 +50,8 @@ class AgentConfig(BaseModel):
         default="basic",
         description="Default Tavily search depth when not overridden by the model.",
     )
-    search_topic: Literal["general", "news", "finance"] = Field(
-        default="general",
+    search_topic: Literal["general", "Tech", "AI"] = Field(
+        default="AI",
         description="Default Tavily search category when not overridden by the model.",
     )
     max_search_results: int = Field(
@@ -60,6 +59,22 @@ class AgentConfig(BaseModel):
         ge=1,
         le=20,
         description="Default maximum number of Tavily results per query.",
+    )
+    max_snippet_chars: int = Field(
+        default=600,
+        ge=100,
+        description="Maximum characters kept per Tavily search result snippet.",
+    )
+    max_rate_limit_retries: int = Field(
+        default=3,
+        ge=0,
+        le=10,
+        description="Number of automatic retries when an LLM provider raises a rate-limit error.",
+    )
+    rate_limit_max_wait_seconds: float = Field(
+        default=65.0,
+        ge=1.0,
+        description="Maximum seconds to wait on a single rate-limit retry.",
     )
     strict_structured_output: bool = Field(
         default=True,
@@ -99,6 +114,8 @@ class AgentConfig(BaseModel):
             env_values["api_key"] = api_key
         if tavily_key := os.getenv("TAVILY_API_KEY"):
             env_values["tavily_api_key"] = tavily_key
+        if max_snippet_chars := os.getenv("MAX_SNIPPET_CHARS"):
+            env_values["max_snippet_chars"] = int(max_snippet_chars)
 
         env_values.update({k: v for k, v in overrides.items() if v is not None})
         return cls(**env_values)

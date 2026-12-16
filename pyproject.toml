@@ -9,6 +9,7 @@ description = "Flexible topic-search AI agent using Tavily search, LiteLLM (defa
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "langgraph>=1.0,<2",
     "litellm>=1.60.0",
     "pydantic>=2.7.0",
     "python-dotenv>=1.0.0",
