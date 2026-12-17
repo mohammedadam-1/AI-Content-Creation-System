@@ -40,6 +40,7 @@ class AgentConfig(BaseModel):
         le=20,
         description="Maximum tool-calling iterations before forcing final synthesis.",
     )
+    max_research_restarts: int = Field(default=2, ge=1, le=10)
     max_validation_retries: int = Field(
         default=2,
         ge=0,
@@ -50,8 +51,8 @@ class AgentConfig(BaseModel):
         default="basic",
         description="Default Tavily search depth when not overridden by the model.",
     )
-    search_topic: Literal["general", "Tech", "AI"] = Field(
-        default="AI",
+    search_topic: Literal["general", "news", "finance"] = Field(
+        default="general",
         description="Default Tavily search category when not overridden by the model.",
     )
     max_search_results: int = Field(

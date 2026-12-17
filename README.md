@@ -13,10 +13,23 @@ flowchart LR
     research -->|no calls| synthesize
     search -->|rounds remaining| research
     search -->|limit reached| synthesize
-    synthesize --> End
+    synthesize --> prepare_query
+    subgraph fact_check[Fact checker]
+        prepare_query --> verification_search
+        verification_search --> verify_finding
+        verify_finding -->|supported and more findings| prepare_query
+    end
+    fact_check -->|all supported| End
+    fact_check -->|failed and restarts remain| Reset[Clear research state]
+    Reset --> research
+    fact_check -->|limit reached| Error
 ```
 
-Each research round counts one model decision. The search node executes all requested tools in order, including on the last round. Synthesis runs without tools and validates the report with Pydantic. Format fallbacks and rate-limit retries stay local to model calls so they do not repeat completed searches.
+Each research round counts one model decision. The search node executes all requested tools in order, including on the last round. Synthesis runs without tools and validates the report with Pydantic.
+
+Both the CLI and Python API require fact checking. Each finding gets a fresh Tavily search and a boolean LLM verdict against the returned excerpts. Custom response models are checked as one document. A fresh search may return the same sources. The checker stops at the first unsupported finding. Failed verification, invalid verdicts and empty finding lists restart research with the original topic and instructions. After two restarts by default (`AgentConfig.max_research_restarts`), the workflow raises an error without returning a report. API failures can also stop the run. Each attempt consumes additional API usage.
+
+`run_with_trace()` includes the total attempt count in `attempts` and the successful attempt's verification searches in `verification_queries`. Research queries and sources remain separate from verification searches.
 
 
 The default model output contains only `topic` and `key_findings` (each with `claim` and `supporting_evidence`). Python adds `sources` and `search_queries_executed` from the search trace to the final report. Custom response models define their own fields.

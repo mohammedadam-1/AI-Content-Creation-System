@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, Field
 
-from search_agent.agent import TopicSearchAgent
+from search_agent.agent import TopicSearchAgent, _ResearchAgent
 from search_agent.cli import main as cli_main
 from search_agent.config import DEFAULT_GROQ_MODEL, AgentConfig
 from search_agent.schemas import TopicSearchReport
@@ -149,7 +149,7 @@ def test_agent_executes_tavily_tool_loop_and_returns_pydantic_report() -> None:
         return responses.pop(0)
 
     config = AgentConfig(model="groq/llama-3.3-70b-versatile", max_iterations=4)
-    agent = TopicSearchAgent(config=config, tavily_tool=tool, completion_fn=fake_completion)
+    agent = _ResearchAgent(config=config, tavily_tool=tool, completion_fn=fake_completion)
 
     trace = agent.run_with_trace("Quantum error correction")
 
@@ -218,7 +218,7 @@ def test_agent_supports_custom_pydantic_model_and_format_fallbacks(reject_json_o
             content='```json\n{"headline": "LiteLLM + Groq", "bullet_points": ["Fast inference"]}\n```'
         )
 
-    agent = TopicSearchAgent(
+    agent = _ResearchAgent(
         config=AgentConfig(model="groq/llama-3.1-8b-instant"),
         tavily_tool=tool,
         completion_fn=fake_completion,
@@ -250,7 +250,7 @@ def test_gpt_oss_empty_synthesis(recover: bool) -> None:
         response.choices[0].finish_reason = "length"
         return response
 
-    agent = TopicSearchAgent(
+    agent = _ResearchAgent(
         config=AgentConfig(model="groq/openai/gpt-oss-120b", max_validation_retries=1),
         tavily_tool=TavilySearchTool(client=FakeTavilyClient()),
         completion_fn=completion,
@@ -285,7 +285,7 @@ def test_agent_retries_on_pydantic_validation_error() -> None:
             return _make_llm_response(content='{"topic": "Test", "count": "not-an-int"}')
         return _make_llm_response(content='{"topic": "Test", "count": 3}')
 
-    agent = TopicSearchAgent(
+    agent = _ResearchAgent(
         config=AgentConfig(max_validation_retries=1),
         tavily_tool=tool,
         completion_fn=fake_completion,
@@ -313,7 +313,7 @@ def test_cli_json_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capture
 
 
 def test_agent_rejects_empty_topic() -> None:
-    agent = TopicSearchAgent(
+    agent = _ResearchAgent(
         config=AgentConfig(),
         tavily_tool=TavilySearchTool(client=FakeTavilyClient()),
         completion_fn=lambda **_: _make_llm_response(),
@@ -350,7 +350,7 @@ def test_agent_stops_at_max_iterations_and_synthesizes(limit: int) -> None:
             )
         )
 
-    agent = TopicSearchAgent(
+    agent = _ResearchAgent(
         config=AgentConfig(max_iterations=limit),
         tavily_tool=tool,
         completion_fn=fake_completion,
@@ -384,7 +384,7 @@ def test_groq_missing_query_recovery(outcome: str) -> None:
             "function": {"name": "tavily_search", "arguments": '{"query":"test evidence"}'},
         }])
 
-    agent = TopicSearchAgent(
+    agent = _ResearchAgent(
         config=AgentConfig(max_iterations=1, max_validation_retries=1),
         completion_fn=completion,
         tavily_tool=TavilySearchTool(client=client),
@@ -417,7 +417,7 @@ def test_graph_starts_with_fresh_state_on_reuse() -> None:
         _make_llm_response(content="Done"),
         _make_llm_response(content='{"topic":"Two","key_findings":[]}'),
     ])
-    agent = TopicSearchAgent(
+    agent = _ResearchAgent(
         config=AgentConfig(max_iterations=1),
         tavily_tool=TavilySearchTool(client=FakeTavilyClient()),
         completion_fn=lambda **kwargs: next(responses),
@@ -465,7 +465,7 @@ def test_agent_handles_unknown_tool_gracefully() -> None:
             )
         )
 
-    agent = TopicSearchAgent(
+    agent = _ResearchAgent(
         config=AgentConfig(),
         tavily_tool=tool,
         completion_fn=fake_completion,
@@ -566,7 +566,7 @@ def test_agent_preserves_full_history_without_token_caps(monkeypatch: pytest.Mon
         )
 
     config = AgentConfig.from_env(max_iterations=5)
-    agent = TopicSearchAgent(config=config, tavily_tool=tool, completion_fn=fake_completion)
+    agent = _ResearchAgent(config=config, tavily_tool=tool, completion_fn=fake_completion)
 
     trace = agent.run_with_trace("Token cap test")
     assert trace.output.key_findings[0].claim == "All searches completed."
@@ -616,7 +616,7 @@ def test_agent_retries_on_groq_rate_limit_and_parses_wait_time() -> None:
             )
         )
 
-    agent = TopicSearchAgent(
+    agent = _ResearchAgent(
         config=AgentConfig(max_rate_limit_retries=2),
         tavily_tool=tool,
         completion_fn=fake_completion,
@@ -636,7 +636,7 @@ def test_agent_raises_after_exhausting_rate_limit_retries() -> None:
     def always_limited(**kwargs: Any) -> Any:
         raise FakeRateLimitError("Rate limit reached. Please try again in 2.0s.")
 
-    agent = TopicSearchAgent(
+    agent = _ResearchAgent(
         config=AgentConfig(max_rate_limit_retries=2),
         tavily_tool=TavilySearchTool(client=FakeTavilyClient()),
         completion_fn=always_limited,
@@ -645,3 +645,95 @@ def test_agent_raises_after_exhausting_rate_limit_retries() -> None:
     with pytest.raises(FakeRateLimitError):
         agent.run("Always limited")
     assert len(sleep_durations) == 2
+
+
+@pytest.mark.parametrize("verdict", ['{"verified":false}', '{"verified":"true"}', 'invalid'])
+def test_mandatory_verification_restarts_from_original_input(verdict: str) -> None:
+    client = FakeTavilyClient()
+    starts = []
+    checks = []
+
+    def completion(**kwargs: Any) -> Any:
+        if "tools" in kwargs:
+            starts.append(kwargs["messages"])
+            return _make_llm_response(content="Done")
+        if kwargs["response_format"]["type"] == "json_object":
+            checks.append(kwargs)
+            return _make_llm_response(content=verdict if len(checks) == 2 else '{"verified":true}')
+        return _make_llm_response(content=json.dumps({
+            "topic": "Example", "key_findings": [
+                {"claim": claim, "supporting_evidence": "Evidence"} for claim in ["one", "two"]
+            ],
+        }))
+
+    agent = TopicSearchAgent(config=AgentConfig(), tavily_tool=TavilySearchTool(client=client),
+                            completion_fn=completion)
+    result = agent.run_with_trace("Example", instructions="Keep it short")
+    assert result.attempts == 2
+    assert len(starts) == 2 and starts[0] == starts[1]
+    assert "Keep it short" in starts[1][1]["content"]
+    assert len(client.calls) == len(checks) == 4
+    assert all(call["topic"] == "general" for call in client.calls)
+    assert len(result.verification_queries) == 2
+    assert all("fresh_sources" in call["messages"][1]["content"] for call in checks)
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_never_returns_unverified_report(empty: bool) -> None:
+    client = FakeTavilyClient()
+    starts = []
+
+    def completion(**kwargs: Any) -> Any:
+        if "tools" in kwargs:
+            starts.append(True)
+            return _make_llm_response(content="Done")
+        if kwargs["response_format"]["type"] == "json_object":
+            return _make_llm_response(content='{"verified":false}')
+        return _make_llm_response(content=json.dumps({
+            "topic": "Example", "key_findings": [] if empty else [
+                {"claim": "Unsupported", "supporting_evidence": "Wrong"}
+            ],
+        }))
+
+    agent = TopicSearchAgent(config=AgentConfig(max_research_restarts=1),
+                            tavily_tool=TavilySearchTool(client=client), completion_fn=completion)
+    with pytest.raises(ValueError, match="verification failed after 2"):
+        agent.run("Example")
+    assert len(starts) == 2
+    assert len(client.calls) == (0 if empty else 2)
+
+
+@pytest.mark.parametrize("failure", [None, "blank", "no_evidence", "negative"])
+def test_fact_checker_subgraph_routes_findings(failure: str | None) -> None:
+    from search_agent.agent import AgentRunResult, FactCheckerAgent
+
+    claims = [f"claim {i}" for i in range(12)]
+    if failure == "blank":
+        claims[1] = " "
+    client = FakeTavilyClient()
+    if failure == "no_evidence":
+        client.responses["Evidence for and against claim 1"] = {"results": []}
+    checked = []
+
+    def completion(**kwargs: Any) -> Any:
+        payload = json.loads(kwargs["messages"][1]["content"])
+        claim = payload["finding"]["claim"]
+        assert claim in payload["fresh_sources"][0]["snippet"]
+        checked.append(claim)
+        return _make_llm_response(content=json.dumps({
+            "verified": not (failure == "negative" and claim == "claim 1")
+        }))
+
+    checker = FactCheckerAgent(TavilySearchTool(client=client), completion)
+    trace = AgentRunResult(
+        model="test",
+        output=TopicSearchReport(
+            topic="Test",
+            key_findings=[{"claim": c, "supporting_evidence": "Evidence"} for c in claims],
+        ),
+    )
+    assert checker.verify("Test", trace) is (failure is None)
+    expected = {None: 12, "blank": 1, "no_evidence": 1, "negative": 2}[failure]
+    assert checked == claims[:expected]
+    assert trace.verification_queries == [call["query"] for call in client.calls]
+    assert len(client.calls) == expected + int(failure == "no_evidence")
