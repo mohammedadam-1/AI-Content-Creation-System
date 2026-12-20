@@ -737,3 +737,134 @@ def test_fact_checker_subgraph_routes_findings(failure: str | None) -> None:
     assert checked == claims[:expected]
     assert trace.verification_queries == [call["query"] for call in client.calls]
     assert len(client.calls) == expected + int(failure == "no_evidence")
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_strategy_after_verification_only(passed: bool) -> None:
+    from search_agent import ContentStrategistAgent
+    from search_agent.cli import format_strategies
+
+    stages = []
+
+    def complete(**kwargs: Any) -> Any:
+        if "tools" in kwargs:
+            return _make_llm_response(content="Done")
+        rf = kwargs["response_format"]
+        if rf["type"] == "json_object":
+            return _make_llm_response(content=json.dumps({"verified": passed}))
+        name = rf["json_schema"]["name"]
+        if name == "ResearchSynthesis":
+            return _make_llm_response(content=json.dumps({
+                "topic": "Space", "key_findings": [{"claim": "Mars is red", "supporting_evidence": "Iron oxide"}]
+            }))
+        stages.append(name)
+        brief = json.loads(kwargs["messages"][1]["content"])
+        assert brief["platform"] == "YouTube" and brief["audience"] == "Students"
+        assert set(brief["findings"]) == {"F1"}
+        assert kwargs["temperature"] == 0.7
+        if name == "StoryAngles":
+            data = {"angles": ["Color", "Chemistry", "Observation"]}
+        elif name == "StoryHooks":
+            assert brief["angles"][0] == "Color"
+            data = {"hooks": ["Why red?", "What is rust?", "What do you see?"]}
+        else:
+            assert brief["hooks"][0] == "Why red?"
+            ref = "F9" if stages.count(name) == 1 else "F1"
+            data = {"narratives": [{"narrative_structure": [
+                {"stage": stage, "description": "Describe Mars", "finding_ids": [ref]}
+                for stage in ["Setup", "Reveal"]
+            ]}] * 3}
+        return _make_llm_response(content=json.dumps(data))
+
+    researcher = TopicSearchAgent(config=AgentConfig(), tavily_tool=TavilySearchTool(client=FakeTavilyClient()),
+                                  completion_fn=complete)
+    strategist = ContentStrategistAgent(researcher)
+    if not passed:
+        with pytest.raises(ValueError, match="verification failed"):
+            strategist.run("Space")
+        assert not stages
+        return
+    report = strategist.run("Space", audience="Students", platform="YouTube")
+    assert stages == ["StoryAngles", "StoryHooks", "StoryNarratives", "StoryNarratives"]
+    assert len(report.strategies) == 3
+    assert report.strategies[1].hook == "What is rust?"
+    assert "Why red?" in format_strategies(report)
+    assert "F1" in format_strategies(report)
+
+
+@pytest.mark.parametrize("angles", [["A", "B"], ["A", "B", " a "], ["A", "B", "C", "D"]])
+def test_strategy_rejects_wrong_count_or_duplicate_angles(angles: list[str]) -> None:
+    from search_agent.strategist import StoryAngles
+    with pytest.raises(ValueError):
+        StoryAngles(angles=angles)
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_unavailable_tool_rejected_before_search(persistent: bool) -> None:
+    client = FakeTavilyClient()
+    calls = []
+
+    def complete(**kwargs: Any) -> Any:
+        if "tools" not in kwargs:
+            return _make_llm_response(content='{"topic":"Test","key_findings":[]}')
+        calls.append(kwargs)
+        if persistent or len(calls) == 1:
+            raise RuntimeError("GroqException - Tool call validation failed: attempted to call tool "
+                               "'tavily_open' which was not in request.tools")
+        return _make_llm_response(content="Done")
+
+    agent = _ResearchAgent(config=AgentConfig(max_validation_retries=1),
+                           tavily_tool=TavilySearchTool(client=client), completion_fn=complete)
+    if persistent:
+        with pytest.raises(RuntimeError, match="tavily_open"):
+            agent.run("Test")
+    else:
+        assert agent.run_with_trace("Test").iterations == 1
+    assert len(calls) == 2
+    assert "only tavily_search" in calls[1]["messages"][-1]["content"]
+    assert not client.calls
+
+
+def test_hooks_cannot_copy_angles() -> None:
+    from search_agent.strategist import StoryHooks
+    with pytest.raises(ValueError, match="Rewrite the hooks"):
+        StoryHooks.model_validate(
+            {"hooks": ["RED  DUST", "How many colors?", "Zoom in!"]},
+            context={"angles": ["Red dust", "Color", "Perspective"]},
+        )
+
+
+def test_fact_checker_deduplicates_pages_and_reuses_queries_per_attempt() -> None:
+    from search_agent.agent import AgentRunResult, FactCheckerAgent
+
+    first = "Evidence for and against first"
+    second = "Evidence for and against second"
+    client = FakeTavilyClient({
+        first: {"results": [
+            {"url": "https://EXAMPLE.com/post/?utm_source=test#intro", "content": "One"},
+            {"url": "https://example.com/post", "content": "One"},
+            {"url": "https://example.com/post?item=2", "content": "Another page"},
+        ]},
+        second: {"results": [
+            {"url": "https://example.com/post#details", "content": "Two"},
+        ]},
+    })
+    seen = []
+
+    def verify(**kwargs: Any) -> Any:
+        seen.append(json.loads(kwargs["messages"][1]["content"])["fresh_sources"])
+        return _make_llm_response(content='{"verified":true}')
+
+    checker = FactCheckerAgent(TavilySearchTool(client=client), verify)
+    report = TopicSearchReport(topic="Test", key_findings=[
+        {"claim": claim, "supporting_evidence": "Details"} for claim in ("first", "second", "second")
+    ])
+    for _ in range(2):
+        trace = AgentRunResult(output=report, model="test")
+        assert checker.verify("Test", trace)
+        assert trace.verification_queries == [first, second]
+        assert [r["snippet"] for r in seen[-3]] == ["One", "Another page"]
+        assert [r["snippet"] for r in seen[-2]] == ["One\nTwo"]
+        assert seen[-1] == seen[-2]
+    assert len(client.calls) == 4
+    assert len(seen) == 6

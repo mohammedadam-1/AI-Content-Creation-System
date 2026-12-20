@@ -2,6 +2,42 @@
 
 A flexible, production-ready AI research agent that searches any topic using **Tavily** as a web-search tool, routes LLM calls through **LiteLLM** (defaulting to **Groq Cloud** models), and returns validated **Pydantic** structured outputs.
 
+## Script writer and human approval
+
+```powershell
+$env:PYTHONPATH="src"
+py -m search_agent "Why does Mars look red?" --script --audience "Students" --platform "YouTube"
+```
+
+After research and verification, the strategist creates three options. The writer ranks each complete angle, hook and narrative together, then writes the strongest option first. Review the preview in the terminal. Enter `y` to approve, `r` to regenerate the current script without entering directions, `d` to describe changes, `n` to select the next unused strategy, or `q` to cancel. Directed revisions can change the hook as well as the body.
+
+The initial draft counts as attempt one. Starting with draft four, each new draft requires fresh, nonblank directions, including when switching strategies. After all three strategies have been tried, you can still revise the current one. Approval and cancellation remain available at every review. Only approved output goes to stdout. Add `--json` to include the strategy, topic and script. Cancellation or closed input leaves stdout empty and returns exit code 2.
+
+LangGraph pauses at the human review node using an in-memory checkpoint. Keep the process open while reviewing. Rejection reuses verified research and skips previously shown choices. No script is published. Check factual wording during review because verification covers the research findings before drafting.
+
+## Content strategist
+
+Use `--strategy` to generate three storytelling options after mandatory research and fact-checking.
+
+```powershell
+$env:PYTHONPATH="src"
+py -m search_agent "Why does Mars look red?" --strategy --audience "Science students" --platform "YouTube"
+```
+
+Add `--json` for the verified research report and three strategies. Without audience or platform options the brief targets a general audience across platforms. Omit `--strategy` for research alone.
+
+```python
+from search_agent import ContentStrategistAgent
+
+report = ContentStrategistAgent().run("Why does Mars look red?", audience="Science students")
+for option in report.strategies:
+    print(option.storytelling_angle, option.hook)
+    for beat in option.narrative_structure:
+        print(beat.stage, beat.description, beat.finding_ids)
+```
+
+The LangGraph subgraph generates angles, hooks, then ordered narratives in three model calls before retries. It has no search tools. Each beat references at least one verified finding. F1 identifies the first entry in `research.key_findings`, F2 the second, and so on. Validation checks reference IDs and rejects duplicate angle or hook text. Review the creative framing and evidence before choosing a strategy. No strategy is selected or published automatically.
+
 ## Workflow
 
 LangGraph controls each research run. The compiled graph is reused, and each invocation starts with fresh in-memory state. No external state service is required.
@@ -27,7 +63,7 @@ flowchart LR
 
 Each research round counts one model decision. The search node executes all requested tools in order, including on the last round. Synthesis runs without tools and validates the report with Pydantic.
 
-Both the CLI and Python API require fact checking. Each finding gets a fresh Tavily search and a boolean LLM verdict against the returned excerpts. Custom response models are checked as one document. A fresh search may return the same sources. The checker stops at the first unsupported finding. Failed verification, invalid verdicts and empty finding lists restart research with the original topic and instructions. After two restarts by default (`AgentConfig.max_research_restarts`), the workflow raises an error without returning a report. API failures can also stop the run. Each attempt consumes additional API usage.
+Both the CLI and Python API require fact checking. Each distinct verification query gets one Tavily search per research attempt. Every finding gets its own boolean verdict. The checker merges excerpts from duplicate URLs into one source per verdict, ignoring fragments, trailing slashes and common tracking parameters. A restart clears both caches. Custom response models are checked as one document. A fresh search may return the same sources. The checker stops at the first unsupported finding. Failed verification, invalid verdicts and empty finding lists restart research with the original topic and instructions. After two restarts by default (`AgentConfig.max_research_restarts`), the workflow raises an error without returning a report. API failures can also stop the run. Each attempt consumes additional API usage.
 
 `run_with_trace()` includes the total attempt count in `attempts` and the successful attempt's verification searches in `verification_queries`. Research queries and sources remain separate from verification searches.
 

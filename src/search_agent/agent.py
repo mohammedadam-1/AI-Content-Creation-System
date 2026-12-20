@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypedDict, TypeVar
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field, ValidationError
@@ -25,6 +26,7 @@ _RESEARCH_SYSTEM_PROMPT = """You are an expert AI research agent with access to 
 Your job is to research any topic accurately and thoroughly using live web searches.
 
 Guidelines:
+- The only available tool is tavily_search. You cannot open URLs. Stop once the retrieved excerpts answer the question.
 - Always call `tavily_search` before answering so your claims are grounded in retrieved sources.
 - Every tavily_search call requires a non-empty "query" string. The optional "topic" selects a search category.
 - Break broad or multi-part topics into focused search queries; run follow-up searches if initial results are incomplete or conflicting.
@@ -207,7 +209,7 @@ class _ResearchAgent:
             {True: "research", False: "synthesize"},
         )
         graph.add_edge("synthesize", END)
-        self._graph = graph.compile()
+        self._graph = graph.compile(checkpointer=False)
 
     def run(
         self,
@@ -267,10 +269,19 @@ class _ResearchAgent:
             except Exception as exc:
                 # Groq can reject the request before the search node receives a call.
                 error = str(exc).lower()
+                if attempt == self.config.max_validation_retries or "tool call validation failed" not in error:
+                    raise
+                if "attempted to call tool" in error and "not in request.tools" in error:
+                    messages = [*state["messages"], {
+                        "role": "user",
+                        "content": (
+                            "The requested tool is unavailable. Finish with the evidence already "
+                            "collected if sufficient. Otherwise use only tavily_search with a query."
+                        ),
+                    }]
+                    continue
                 if (
-                    attempt == self.config.max_validation_retries
-                    or "tool call validation failed" not in error
-                    or "tavily_search" not in error
+                    "tavily_search" not in error
                     or not re.search(r"""missing properties:\s*['"]query['"]""", error)
                 ):
                     raise
@@ -380,10 +391,15 @@ class _ResearchAgent:
         self,
         messages: list[dict[str, Any]],
         response_model: type[T],
+        *,
+        temperature: float | None = None,
+        validation_context: dict[str, Any] | None = None,
     ) -> T:
         strategies = self._build_response_format_strategies(response_model)
         last_error: Exception | None = None
         options: dict[str, Any] = {}
+        if temperature is not None:
+            options["temperature"] = temperature
         if self.config.model in {"groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"}:
             options["reasoning_effort"] = self.config.litellm_extra_kwargs.get("reasoning_effort", "low")
 
@@ -423,7 +439,7 @@ class _ResearchAgent:
                     json_text = _extract_json_text(raw_content)
 
                     try:
-                        return response_model.model_validate_json(json_text)
+                        return response_model.model_validate_json(json_text, context=validation_context)
                     except (ValidationError, ValueError) as exc:
                         last_error = exc
                         attempt_messages.append({"role": "assistant", "content": raw_content})
@@ -512,12 +528,30 @@ class _Verdict(BaseModel, extra="forbid"):
     verified: bool = Field(strict=True)
 
 
+def _source_key(url: str) -> str:
+    """Ignore fragments and common tracking tags but retain content parameters."""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return ""
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return ""
+    params = []
+    for pair in parts.query.split("&"):
+        name = unquote_plus(pair.partition("=")[0]).lower()
+        if pair and not name.startswith("utm_") and name not in {"fbclid", "gclid"}:
+            params.append(pair)
+    return urlunsplit((parts.scheme, parts.netloc.lower(), parts.path.rstrip("/"), "&".join(params), ""))
+
+
 class _FactCheckState(TypedDict):
     topic: str
     findings: list[dict[str, Any]]
     index: int
     query: str
     queries: list[str]
+    source_cache: dict[str, dict[str, Any]]
+    query_cache: dict[str, list[str]]
     evidence: list[dict[str, Any]]
     verified: bool
 
@@ -558,6 +592,7 @@ class FactCheckerAgent:
             {
                 "topic": topic, "findings": items, "index": 0,
                 "query": "", "queries": [], "evidence": [], "verified": False,
+                "source_cache": {}, "query_cache": {},
             },
             config={"recursion_limit": 3 * len(items) + 3},
         )
@@ -577,11 +612,31 @@ class FactCheckerAgent:
 
     def _verification_search(self, state: _FactCheckState) -> dict[str, Any]:
         query = state["query"]
+        sources = dict(state["source_cache"])
+        if query in state["query_cache"]:
+            return {"evidence": [sources[key] for key in state["query_cache"][query]]}
         result = self.tool.execute({"query": query, "max_results": 5})
         if not result.get("ok"):
             raise RuntimeError("Fact-check search failed. No verified report was produced.")
-        evidence = [r for r in result["results"] if r.get("snippet", "").strip()]
-        return {"queries": [*state["queries"], query], "evidence": evidence}
+        keys: list[str] = []
+        for row in result["results"]:
+            key = _source_key(row.get("url") or "")
+            snippet = (row.get("snippet") or "").strip()
+            if not key or not snippet:
+                continue
+            if key not in keys:
+                keys.append(key)
+            if key not in sources:
+                sources[key] = {**row, "snippet": snippet}
+            elif snippet not in sources[key]["snippet"]:
+                # Different searches can surface complementary passages on one page.
+                sources[key] = {**sources[key], "snippet": sources[key]["snippet"] + "\n" + snippet}
+        return {
+            "queries": [*state["queries"], query],
+            "query_cache": {**state["query_cache"], query: keys},
+            "source_cache": sources,
+            "evidence": [sources[key] for key in keys],
+        }
 
     def _verify_finding(self, state: _FactCheckState) -> dict[str, Any]:
         response = self.completion(
@@ -638,7 +693,7 @@ class TopicSearchAgent(_ResearchAgent):
         workflow.add_conditional_edges(
             "fact_check", lambda state: state["verified"], {True: END, False: "research_report"}
         )
-        self._workflow = workflow.compile()
+        self._workflow = workflow.compile(checkpointer=False)
 
     def _generate_report(self, state: _WorkflowState) -> dict[str, Any]:
         trace = super().run_with_trace(

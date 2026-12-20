@@ -1,0 +1,99 @@
+{
+  "research": {
+    "topic": "When did Apollo 11 land on the Moon?",
+    "key_findings": [
+      {
+        "claim": "Apollo 11 landed on the Moon on July 20, 1969.",
+        "supporting_evidence": "NASA sources note that four days after launch on July 16, 1969, Armstrong and Aldrin landed on the Moon's surface on July 20, 1969."
+      }
+    ],
+    "search_queries_executed": [
+      "NASA Apollo 11 moon landing date"
+    ],
+    "sources": [
+      {
+        "title": "Apollo 11 Launch - NASA",
+        "url": "https://www.nasa.gov/image-article/apollo-11-launch",
+        "snippet": "Apollo 11 Launch\n\nThe American flag heralded the launch of Apollo 11, the first Lunar landing mission, on July 16, 1969. The massive Saturn V rocket lifted off from NASA's Kennedy Space Center with astronauts Neil A. Armstrong, Michael Collins, and Edwin \"Buzz\" Aldrin at 9:32 a.m. EDT. Four days later, on July 20, Armstrong and Aldrin landed on the Moon's surface.\n\nThe American flag heralded the launch of Apollo 11, the first Lunar landing mission, on July 16, 1969. [...] The massive Saturn V rocket lifted off from NASA’s Kennedy Space Center with astronauts Neil A. Armstrong, Michael Colli...",
+        "published_date": null,
+        "relevance_score": 0.8978745
+      },
+      {
+        "title": "Apollo 11 - NASA",
+        "url": "https://www.nasa.gov/gallery/apollo-11",
+        "snippet": "# Apollo 11\nThe primary objective of Apollo 11 was to complete a national goal set by President John F. Kennedy on May 25, 1961: perform a crewed lunar landing and return to Earth. Apollo 11 launched July 16, 1969 and landed back on Earth on July 24, 1969.\n\nS69-34875 (June 1969) --- The official emblem of Apollo 11, the United States' first scheduled lunar landing mission. The Apollo... [...] On Jan. 9, 1969, NASA announced the prime crew of the Apollo 11 lunar landing mission. This portrait was taken...\n\nApollo 11 prime crew\n\nNeil Armstrong, donned in his space suit, poses for his official...",
+        "published_date": null,
+        "relevance_score": 0.8912444
+      },
+      {
+        "title": "Apollo 11 Launch - NASA Science",
+        "url": "https://science.nasa.gov/resource/apollo-11-launch",
+        "snippet": "# Apollo 11 Launch\nJuly 10, 2018\n| Credit | NASA |\n|---|---|\n| Historical Date | July 16, 1969 |\n| Language |  | [...] \nOn July 16, 1969, the huge, 363-feet tall Saturn V rocket launches on the Apollo 11 mission from Pad A, Launch Complex 39, Kennedy Space Center, at 9:32 a.m. EDT. Onboard the Apollo 11 spacecraft are astronauts Neil A. Armstrong, commander; Michael Collins, command module pilot; and Edwin E. Aldrin Jr., lunar module pilot. Apollo 11 was the United States' first lunar landing mission.",
+        "published_date": null,
+        "relevance_score": 0.87810534
+      }
+    ]
+  },
+  "strategies": [
+    {
+      "narrative_structure": [
+        {
+          "stage": "Hook",
+          "description": "Pose the quiz question: \"What exact date did Apollo 11 land on the Moon?\"",
+          "finding_ids": [
+            "F1"
+          ]
+        },
+        {
+          "stage": "Answer Reveal",
+          "description": "Provide the correct answer: July 20, 1969, confirming the date of the lunar landing.",
+          "finding_ids": [
+            "F1"
+          ]
+        }
+      ],
+      "storytelling_angle": "Quiz: On which exact date did Apollo 11 land on the Moon?",
+      "hook": "Quiz: What exact date did Apollo 11 land on the Moon?"
+    },
+    {
+      "narrative_structure": [
+        {
+          "stage": "Hook",
+          "description": "Introduce the visual reconstruction challenge: follow the timeline from launch to landing.",
+          "finding_ids": [
+            "F1"
+          ]
+        },
+        {
+          "stage": "Step‑by‑step Reveal",
+          "description": "Show July 16, 1969 launch point, then progress four days forward to July 20, 1969 landing point, illustrating the sequence.",
+          "finding_ids": [
+            "F1"
+          ]
+        }
+      ],
+      "storytelling_angle": "Visual Reconstruction: Step‑by‑step timeline showing launch on July 16 1969 and the Moon landing on July 20 1969 using only the supplied dates.",
+      "hook": "Reconstruction: Follow the timeline from July 16 1969 launch to July 20 1969 landing."
+    },
+    {
+      "narrative_structure": [
+        {
+          "stage": "Hook",
+          "description": "Ask the memory challenge: \"Which day did Apollo 11 touch down on the lunar surface?\"",
+          "finding_ids": [
+            "F1"
+          ]
+        },
+        {
+          "stage": "Recall Confirmation",
+          "description": "Confirm the remembered date as July 20, 1969, matching the factual claim.",
+          "finding_ids": [
+            "F1"
+          ]
+        }
+      ],
+      "storytelling_angle": "Memory Challenge: Recall the specific day Apollo 11 touched down on the lunar surface.",
+      "hook": "Memory challenge: Which day did Apollo 11 touch down on the lunar surface?"
+    }
+  ]
+}

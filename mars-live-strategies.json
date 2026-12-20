@@ -1,0 +1,127 @@
+{
+  "research": {
+    "topic": "Why does Mars look red, and what color is it up close?",
+    "key_findings": [
+      {
+        "claim": "Mars appears red because iron minerals in its dust oxidize, forming rust that colors the planet.",
+        "supporting_evidence": "NASA notes that iron minerals in Martian dirt oxidize, or rust, causing the surface to look red."
+      },
+      {
+        "claim": "Up close, Mars' surface exhibits brown, gold, and tan hues rather than a uniform red.",
+        "supporting_evidence": "Sources describe the Martian rocks and soil as appearing brown, gold, and tan, indicating varied local colors."
+      }
+    ],
+    "search_queries_executed": [
+      "NASA Mars facts brown gold tan oxidization iron dust"
+    ],
+    "sources": [
+      {
+        "title": "Mars: Facts - NASA Science",
+        "url": "https://science.nasa.gov/mars/facts#h-atmosphere:~:text=And%20because%20the%20atmosphere%20is%20so%20thin%2C%20heat%20from%20the%20Sun%20easily%20escapes%20this%20planet",
+        "snippet": "# Mars Facts\n## Namesake\nMars was named by the ancient Romans for their god of war because its reddish color was reminiscent of blood. Other civilizations also named the planet for this attribute — for example, the Egyptians called it \"Her Desher,\" meaning \"the red one.\" Even today, it is frequently called the \"Red Planet\" because iron minerals in the Martian dirt oxidize, or rust, causing the surface to look red. [...] \n## Structure\nMars has a dense core at its center between 930 and 1,300 miles (1,500 to 2,100 kilometers) in radius. It's made of iron, nickel, and sulfur. Surrounding the c...",
+        "published_date": null,
+        "relevance_score": 0.8812066
+      },
+      {
+        "title": "Exploration of Mars | Engineering | Research Starters | EBSCOhost",
+        "url": "https://www.ebsco.com/research-starters/engineering/exploration-mars",
+        "snippet": "# Exploration of Mars\n## Full article\n### Background\nTemperatures on Mars average –81 degrees Fahrenheit (–63 Celsius), with a range of 86 degrees Fahrenheit (30 Celsius) to –284 degrees Fahrenheit (–140 Celsius).\n\nOn the surface, Mars appears brown, gold, and tan; however, Martian rocks and soil contain high amounts of iron, which reacts with oxygen in the atmosphere to form iron oxide, or rust. The Martian dust gets kicked up into the atmosphere and spread around, making the planet appear red from Earth.",
+        "published_date": null,
+        "relevance_score": 0.7752647
+      },
+      {
+        "title": "Tianwen-1: China's Mars Mission",
+        "url": "https://www.drishtiias.com/daily-updates/daily-news-analysis/tianwen-1-china-s-mars-mission",
+        "snippet": "# Tianwen-1: China's Mars Mission\n## Key Points\n  - Martian days are called sols—short for ‘solar day’.\n- Surface:\n  - It has colors such as brown, gold and tan. The reason Mars looks reddish is due to oxidation or rusting of iron in the rocks, and dust of Mars. Hence it is also called Red Planet.\n  - Mars has the largest volcano in the solar system i.e. Olympus Mons. It's three times taller than Earth's Mt. Everest with a base the size of the state of New Mexico. [...] \n- It has colors such as brown, gold and tan. The reason Mars looks reddish is due to oxidation or rusting of iron in the...",
+        "published_date": null,
+        "relevance_score": 0.7749242
+      }
+    ]
+  },
+  "strategies": [
+    {
+      "narrative_structure": [
+        {
+          "stage": "Hook",
+          "description": "Open with the question: What makes Mars look like a giant rusted ball from Earth?",
+          "finding_ids": [
+            "F1"
+          ]
+        },
+        {
+          "stage": "Explanation",
+          "description": "Explain that iron minerals in Martian dust oxidize, forming rust that paints the planet red.",
+          "finding_ids": [
+            "F1"
+          ]
+        },
+        {
+          "stage": "Resolution",
+          "description": "Conclude that the rusted appearance is a planetary‑scale coating of iron oxide.",
+          "finding_ids": [
+            "F1"
+          ]
+        }
+      ],
+      "storytelling_angle": "Rust Cause: Iron oxidation paints Mars red",
+      "hook": "What makes Mars look like a giant rusted ball from Earth?"
+    },
+    {
+      "narrative_structure": [
+        {
+          "stage": "Hook",
+          "description": "Pose the curiosity: Ever wonder why rover photos show brown, gold, and tan instead of plain red?",
+          "finding_ids": [
+            "F2"
+          ]
+        },
+        {
+          "stage": "Close‑up Reveal",
+          "description": "Show rover images that capture the surface’s brown, gold, and tan hues, highlighting local color variation.",
+          "finding_ids": [
+            "F2"
+          ]
+        },
+        {
+          "stage": "Resolution",
+          "description": "Summarize that up close, Mars displays a palette of brown, gold, and tan rather than a uniform red.",
+          "finding_ids": [
+            "F2"
+          ]
+        }
+      ],
+      "storytelling_angle": "Close‑up Palette: Brown, gold, and tan dominate the surface",
+      "hook": "Ever wonder why rover photos show brown, gold, and tan instead of plain red?"
+    },
+    {
+      "narrative_structure": [
+        {
+          "stage": "Hook",
+          "description": "Ask: Could the Red Planet actually be a patchwork of colors we’ve never imagined?",
+          "finding_ids": [
+            "F1",
+            "F2"
+          ]
+        },
+        {
+          "stage": "Contrast",
+          "description": "Contrast the distant rust‑red view (F1) with the varied brown, gold, and tan textures seen up close (F2).",
+          "finding_ids": [
+            "F1",
+            "F2"
+          ]
+        },
+        {
+          "stage": "Resolution",
+          "description": "Reveal that Mars shifts from a uniform red silhouette to a multicolored landscape when examined in detail.",
+          "finding_ids": [
+            "F1",
+            "F2"
+          ]
+        }
+      ],
+      "storytelling_angle": "Perception Shift: From a uniform red planet to a multicolored reality",
+      "hook": "Could the Red Planet actually be a patchwork of colors we’ve never imagined?"
+    }
+  ]
+}
